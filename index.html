@@ -1,0 +1,847 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>2D Craft — self-contained improved textures & fluid animations</title>
+<style>
+  :root{--ui-bg: rgba(12,12,12,0.85); --accent:#f5e942}
+  html,body{height:100%; margin:0; background:#090b10; font-family:system-ui,Segoe UI,Roboto,monospace;}
+  #game { display:block; margin:8px auto; image-rendering:pixelated; border:4px solid #111; background:#000; }
+  #ui { position: fixed; left:50%; transform:translateX(-50%); bottom:18px; display:flex; gap:10px;
+        padding:10px 12px; border-radius:12px; background:var(--ui-bg); box-shadow:0 6px 30px #0008; z-index:20;}
+  .slot { width:56px; height:56px; border-radius:10px; border:2px solid #222; background:#111; display:flex;
+         align-items:center; justify-content:center; position:relative; cursor:pointer; }
+  .slot.selected { box-shadow:0 0 22px var(--accent); border-color: #c6b93a; }
+  .slot canvas { width:42px; height:42px; image-rendering:pixelated; border-radius:6px; }
+  .count { position:absolute; right:6px; bottom:4px; color:#fff; font-weight:700; font-family:monospace;
+           text-shadow:0 0 6px #000; font-size:13px; }
+  #instructions { position:fixed; top:8px; left:50%; transform:translateX(-50%); background:var(--ui-bg);
+                  color:#fff; padding:8px 12px; border-radius:10px; font-size:13px; z-index:20; }
+  #health { position:fixed; top:8px; right:12px; background:rgba(200,0,0,0.9); color:#fff; padding:8px 12px;
+           border-radius:10px; font-weight:800; letter-spacing:0.6px; z-index:20; font-family:monospace; }
+  @media(max-width:900px){ #game{width:calc(100vw - 32px); height:calc((100vw - 32px)*9/16);} }
+</style>
+</head>
+<body>
+
+<canvas id="game" width="1152" height="648"></canvas>
+
+<div id="ui"></div>
+<div id="instructions">
+  ←/A &nbsp;→/D = move • W/Space/↑ = jump • <b>E</b> = attack (sword) • Click to place/remove blocks • 1–6 to select
+</div>
+<div id="health">HP: 100</div>
+
+<script>
+/* =========================================================================
+   2D Craft — Single-file game
+   - All textures are drawn programmatically into offscreen canvases (no external files)
+   - Player + mobs have sprite-frame animations (frames drawn at runtime)
+   - Smooth movement using delta time, easing and interpolation
+   - Inventory including sword (E to attack)
+   - Mobs spawn/activate at night and chase player if close
+   - Sword swing with easing arc; hits mobs and plays damage
+   ========================================================================= */
+
+(() => {
+  // Config
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  ctx.imageSmoothingEnabled = false;
+
+  // Visible size (logical)
+  let W = canvas.width, H = canvas.height;
+
+  // Tile / map size
+  const TILE = 32;
+  const MAP_W = 80;
+  const MAP_H = 20;
+
+  // Game state
+  let map = [];
+  for (let y=0;y<MAP_H;y++){
+    map[y] = Array(MAP_W).fill(0);
+  }
+
+  // Blocks: 0 empty, 1 grass, 2 dirt, 3 stone, 4 trunk, 5 leaves, 6 spikes, 7 planks, 8 glass, 9 door
+  const BLOCK_NAMES = {1:'grass',2:'dirt',3:'stone',4:'trunk',5:'leaves',6:'spikes',7:'planks',8:'glass',9:'door'};
+
+  // Create nice procedural terrain
+  function generateTerrain(){
+    const base = MAP_H - 5;
+    for (let x=0; x<MAP_W; x++){
+      // smooth hills with sine + noise
+      const hill = Math.floor(2*Math.sin(x/7) + (Math.random()*0.6-0.3));
+      const top = base + hill;
+      for (let y=0; y<MAP_H; y++){
+        if (y > top) map[y][x] = 3;
+        else if (y === top) map[y][x] = 1;
+        else if (y > top - 2) map[y][x] = 2;
+        else map[y][x] = 0;
+      }
+    }
+  }
+  generateTerrain();
+
+  // Insert trees
+  function addTrees(){
+    for (let x=4; x<MAP_W-4; x+=Math.floor(6 + Math.random()*10)){
+      const ground = findGroundX(x);
+      if (!ground) continue;
+      const gx = ground.x, gy = ground.y;
+      // trunk 3 high
+      for (let t=1; t<=3; t++) if (gy - t >= 0) map[gy - t][gx] = 4;
+      // leaves 3x3
+      for (let lx=-2; lx<=2; lx++){
+        for (let ly=-4; ly<=-2; ly++){
+          const tx = gx + lx, ty = gy + ly;
+          if (tx>=0 && tx<MAP_W && ty>=0 && ty<MAP_H && map[ty][tx] === 0) map[ty][tx] = 5;
+        }
+      }
+    }
+  }
+  function findGroundX(x){
+    for (let y=0;y<MAP_H;y++){
+      if (map[y][x] === 1 || map[y][x] === 2 || map[y][x] === 3) {
+        return {x, y};
+      }
+    }
+    return null;
+  }
+  addTrees();
+
+  // Add village (simple small houses)
+  function addVillage(){
+    const start = Math.max(10, Math.floor(MAP_W * 0.6));
+    for (let h=0; h<3; h++){
+      const x0 = start + h*6;
+      const gy = findGroundX(x0).y;
+      // floor
+      for (let x=x0; x<x0+5; x++) map[gy][x] = 7;
+      // walls
+      for (let y=gy-1; y>gy-4; y--){
+        map[y][x0] = 7; map[y][x0+4] = 7;
+        for (let x=x0+1;x<x0+4;x++){
+          map[y][x] = 0;
+        }
+      }
+      map[gy-1][x0+2] = 9; // door
+      // roof
+      map[gy-4][x0+1] = 7; map[gy-4][x0+2] = 7; map[gy-4][x0+3] = 7;
+    }
+  }
+  addVillage();
+
+  // Place spikes as traps
+  for (let x=8; x<MAP_W; x+=12){
+    const g = findGroundX(x);
+    if (g) map[g.y - 0][x] = 6;
+  }
+
+  /* ----------------------------
+     TEXTURE / SPRITE GENERATORS
+     All textures are generated here to avoid external files.
+     ---------------------------- */
+
+  // helper to make offscreen canvas
+  function makeCanvas(w,h){
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    return c;
+  }
+
+  // Create block textures (pixel-art-ish)
+  const tx = {};
+  function genBlockTextures(){
+    // grass (top darker strip + pixels)
+    let c = makeCanvas(TILE,TILE); let cx=c.getContext('2d');
+    cx.fillStyle='#47a047'; cx.fillRect(0,0,TILE,TILE);
+    cx.fillStyle='#2f7a2f';
+    for (let i=0;i<18;i+=2) cx.fillRect(i, TILE-6, 1, 3);
+    cx.fillStyle='#7ed27e'; cx.fillRect(0,0,TILE,6);
+    tx.grass = c;
+
+    // dirt
+    c = makeCanvas(TILE,TILE); cx=c.getContext('2d');
+    cx.fillStyle='#8b5a33'; cx.fillRect(0,0,TILE,TILE);
+    cx.fillStyle='#6f4327';
+    for (let i=0;i<18;i+=3) cx.fillRect((i*5)%TILE, (i*3)%TILE, 2,2);
+    tx.dirt = c;
+
+    // stone
+    c = makeCanvas(TILE,TILE); cx=c.getContext('2d');
+    cx.fillStyle = '#8b8b8b'; cx.fillRect(0,0,TILE,TILE);
+    cx.fillStyle = '#6e6e6e';
+    for (let i=0;i<22;i++) cx.fillRect(Math.random()*TILE, Math.random()*TILE, 1,2);
+    tx.stone = c;
+
+    // trunk (wood)
+    c = makeCanvas(TILE,TILE); cx=c.getContext('2d');
+    cx.fillStyle='#935d30'; cx.fillRect(0,0,TILE,TILE);
+    cx.fillStyle='#6f3f1d'; cx.fillRect(6,0,4,TILE);
+    cx.fillStyle='#4a2b16'; cx.fillRect(12,6,4,4);
+    tx.trunk = c;
+
+    // leaves
+    c = makeCanvas(TILE,TILE); cx=c.getContext('2d');
+    cx.fillStyle = '#2f8b2f'; cx.fillRect(0,0,TILE,TILE);
+    cx.fillStyle = '#4fb74f';
+    for (let i=0;i<24;i++) cx.fillRect(Math.random()*TILE, Math.random()*TILE, 2,2);
+    tx.leaves = c;
+
+    // spikes
+    c = makeCanvas(TILE,TILE); cx=c.getContext('2d');
+    cx.fillStyle='#1b1b1b'; cx.fillRect(0,0,TILE,TILE);
+    cx.fillStyle='#c92a2a';
+    for (let i=0;i<4;i++){
+      cx.beginPath();
+      cx.moveTo(i*(TILE/4), TILE);
+      cx.lineTo(i*(TILE/4)+TILE/8, TILE*0.45);
+      cx.lineTo(i*(TILE/4)+TILE/4, TILE);
+      cx.fill();
+    }
+    tx.spikes = c;
+
+    // planks
+    c = makeCanvas(TILE,TILE); cx=c.getContext('2d');
+    cx.fillStyle = '#b07a45'; cx.fillRect(0,0,TILE,TILE);
+    cx.fillStyle = '#8d5d36';
+    for (let i=0;i<3;i++) cx.fillRect(0,i*10+6,TILE,4);
+    tx.planks = c;
+
+    // glass
+    c = makeCanvas(TILE,TILE); cx=c.getContext('2d');
+    cx.fillStyle='rgba(172, 225, 255, 0.85)'; cx.fillRect(0,0,TILE,TILE);
+    cx.strokeStyle='#88d2ff'; cx.lineWidth=2;
+    cx.beginPath(); cx.moveTo(4,4); cx.lineTo(TILE-4,TILE-4); cx.moveTo(TILE-4,4); cx.lineTo(4,TILE-4); cx.stroke();
+    tx.glass = c;
+
+    // door
+    c = makeCanvas(TILE,TILE); cx=c.getContext('2d');
+    cx.fillStyle='#422812'; cx.fillRect(0,0,TILE,TILE);
+    cx.fillStyle='#2d1b0e'; cx.fillRect(10,8,12,16);
+    cx.fillStyle='#111'; cx.beginPath(); cx.arc(18,18,2,0,Math.PI*2); cx.fill();
+    tx.door = c;
+  }
+  genBlockTextures();
+
+  // Larger sprite generation for player + mobs + sword: create multiple frames for fluid animation
+
+  // PLAYER: 8 frames (idle+breathe + walk cycle)
+  const PLAYER_FRAMES = [];
+  function genPlayerFrames(){
+    for (let f = 0; f < 8; f++){
+      const w = TILE, h = TILE*2;
+      const c = makeCanvas(w,h); const cx = c.getContext('2d');
+      // base body (jacket, head, legs)
+      // subtle shading varies per frame
+      const jacket = ['#c23b3b','#bf2f2f','#c84848','#c23b3b'][f%4];
+      cx.fillStyle = jacket; cx.fillRect(6,18,w-12,h-18);
+      // head with slight bob
+      const bob = Math.round(Math.sin(f/8*Math.PI*2)*2);
+      cx.fillStyle='#ffd7b3'; cx.fillRect(6,2+w*0*0 + bob,20,18);
+      // eyes (blink on frame 6)
+      cx.fillStyle = (f===6 ? '#f0c0a0' : '#fff'); cx.fillRect(10,6+bob,4,4); cx.fillRect(18,6+bob,4,4);
+      cx.fillStyle=(f===6 ? '#f0c0a0' : '#222'); if (f!==6){cx.fillRect(11,7+bob,2,2); cx.fillRect(19,7+bob,2,2)}
+      // legs shading
+      cx.fillStyle='#553333'; cx.fillRect(6,48-bob,8,14); cx.fillRect(18,48+bob,8,14);
+      // small accessory (belt)
+      cx.fillStyle='#333'; cx.fillRect(6,36,20,4);
+      PLAYER_FRAMES.push(c);
+    }
+  }
+  genPlayerFrames();
+
+  // SWORD texture (simple)
+  const SWORD_IMG = (()=>{
+    const c = makeCanvas(48,48); const cx=c.getContext('2d');
+    cx.fillStyle='#d9d9e6'; cx.fillRect(22,6,4,26); // blade
+    cx.fillStyle='#bdbdcd'; cx.fillRect(18,26,12,4); // guard
+    cx.fillStyle='#5a331a'; cx.fillRect(20,30,8,6); // handle
+    // shine lines
+    cx.strokeStyle='#fff'; cx.lineWidth=1;
+    cx.beginPath(); cx.moveTo(24,8); cx.lineTo(26,12); cx.stroke();
+    return c;
+  })();
+
+  // MOB frames (6 frames)
+  const MOB_FRAMES = [];
+  function genMobFrames(){
+    for (let f=0; f<6; f++){
+      const w = Math.round(TILE*0.9), h = Math.round(TILE*1.8);
+      const c = makeCanvas(w,h); const cx = c.getContext('2d');
+      // body
+      const base = '#0f6b2d'; cx.fillStyle = base; cx.fillRect(2,2,w-4,h-4);
+      // eyes move slightly per frame
+      cx.fillStyle='#fff'; cx.fillRect(6 + (f%2),8,6,6); cx.fillRect(16 + (f%3),8,6,6);
+      cx.fillStyle='#000'; cx.fillRect(8 + (f%2),10,2,2); cx.fillRect(18 + (f%3),10,2,2);
+      // belly shading
+      cx.fillStyle = '#0a4d20'; cx.fillRect(4, 30 + (f%2), w-8, 14);
+      // legs
+      cx.fillStyle='#06341a'; cx.fillRect(6, h-14 + (f%2), 6, 12); cx.fillRect(w-12, h-14 - (f%2), 6, 12);
+      MOB_FRAMES.push(c);
+    }
+  }
+  genMobFrames();
+
+  /* ----------------------------
+     INPUT / UI / Inventory
+     ---------------------------- */
+
+  const UI = document.getElementById('ui');
+  const HEALTH = document.getElementById('health');
+
+  // Inventory: blocks + sword (item code 100)
+  const inventoryOrder = [1,2,3,4,5,100];
+  const inventoryCount = {1:50,2:40,3:30,4:20,5:60,100:1};
+  let selectedIndex = 0;
+
+  function buildInventoryUI(){
+    UI.innerHTML = '';
+    inventoryOrder.forEach((id,i) => {
+      const slot = document.createElement('div'); slot.className='slot';
+      if (i===selectedIndex) slot.classList.add('selected');
+      slot.onclick = () => { selectedIndex = i; buildInventoryUI(); };
+      const mini = document.createElement('canvas'); mini.width=TILE; mini.height=TILE;
+      const mx = mini.getContext('2d'); mx.imageSmoothingEnabled=false;
+      if (id===100) mx.drawImage(SWORD_IMG,0,0,TILE,TILE);
+      else {
+        const name = BLOCK_NAMES[id];
+        const img = name ? tx[name] : null;
+        if (img) mx.drawImage(img,0,0,TILE,TILE);
+      }
+      slot.appendChild(mini);
+      if (id!==100){
+        const cdiv = document.createElement('div'); cdiv.className='count'; cdiv.textContent = inventoryCount[id]||0;
+        slot.appendChild(cdiv);
+      }
+      UI.appendChild(slot);
+    });
+  }
+  buildInventoryUI();
+
+  // Input keys
+  const keys = {};
+  window.addEventListener('keydown', e => {
+    keys[e.key.toLowerCase()] = true;
+    // numbers 1..6
+    if (/^[1-6]$/.test(e.key)) {
+      selectedIndex = Number(e.key)-1; buildInventoryUI();
+    }
+    // prevent scrolling on space/arrow keys
+    if ([' ', 'ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key)) e.preventDefault();
+  });
+  window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+  // Mouse for placing removing
+  let mouse = {x:0,y:0};
+  canvas.addEventListener('mousemove', e => {
+    const rect = canvas.getBoundingClientRect();
+    mouse.x = (e.clientX - rect.left) * (canvas.width / rect.width);
+    mouse.y = (e.clientY - rect.top) * (canvas.height / rect.height);
+  });
+  canvas.addEventListener('mousedown', e => {
+    const bx = Math.floor((mouse.x + cam.x) / TILE);
+    const by = Math.floor((mouse.y + cam.y) / TILE);
+    if (e.button === 0) {
+      // place if empty and is block item
+      const id = inventoryOrder[selectedIndex];
+      if (id !== 100 && map[by] && map[by][bx] === 0 && inventoryCount[id] > 0) {
+        map[by][bx] = id; inventoryCount[id]--; buildInventoryUI();
+      }
+    } else if (e.button === 2) {
+      // remove (not spikes)
+      if (map[by] && map[by][bx] !== 0 && map[by][bx] !== 6) {
+        const removed = map[by][bx];
+        map[by][bx] = 0;
+        if (inventoryCount[removed] !== undefined) inventoryCount[removed]++; else inventoryCount[removed]=1;
+        buildInventoryUI();
+      }
+    }
+  });
+
+  // Prevent context menu on right click
+  canvas.addEventListener('contextmenu', e=>e.preventDefault());
+
+  /* ----------------------------
+     PHYSICS, PLAYER, MOBS
+     ---------------------------- */
+
+  // Player (2 tiles tall)
+  const player = {
+    x: TILE * 6,
+    y: TILE * (MAP_H - 6) - TILE*2,
+    w: TILE * 0.9,
+    h: TILE * 1.9,
+    vx: 0, vy: 0,
+    maxSpeed: 220, // pixels/sec
+    accel: 1100,
+    friction: 10,
+    gravity: 2200,
+    jumpVel: -650,
+    onGround: false,
+    hp: 100,
+    dmgCooldown: 0,
+    attackCooldown: 0,
+    facing: 1,
+    animTime: 0,
+    animFrame: 0,
+    swing: { active:false, t:0, duration: 280 } // ms
+  };
+
+  // Convert "pixels-per-second" style to per-frame using dt
+  function sign(x){ return x>0?1:x<0?-1:0; }
+
+  // Camera
+  const cam = {x:0,y:0,update(){ cam.x = clamp(player.x + player.w/2 - W/2, 0, MAP_W*TILE - W); cam.y = clamp(player.y + player.h/2 - H/2, 0, MAP_H*TILE - H); }};
+
+  // Mobs
+  class Mob {
+    constructor(x,y){
+      this.x = x; this.y = y; this.w = TILE*0.9; this.h = TILE*1.8;
+      this.vx = 0; this.vy = 0; this.onGround = false;
+      this.hp = 40; this.alive = true; this.animTime= Math.random()*200; this.frame=0;
+      this.facing = Math.random() < 0.5 ? -1 : 1;
+      this.followRange = 220;
+      this.jumpSpeed = -520;
+      this.speedMax = 160;
+      this.attackCooldown = 0;
+    }
+    update(dt){
+      if (!this.alive) return;
+      // only active at night (we'll use dayProgress global)
+      if (dayProgress < 0.6) return;
+
+      // basic gravity
+      this.vy += player.gravity * dt;
+      if (this.vy > 800) this.vy = 800;
+
+      // find distance to player
+      const cx = this.x + this.w/2, cy = this.y + this.h/2;
+      const px = player.x + player.w/2, py = player.y + player.h/2;
+      const dx = px - cx, dy = py - cy;
+      const dist = Math.hypot(dx,dy);
+
+      if (dist < this.followRange){
+        // chase: accelerate toward player
+        const dir = dx > 0 ? 1 : -1; this.facing = dir;
+        this.vx += dir * 760 * dt;
+        // occasional jump if blocked or player above
+        if (this.onGround && (Math.random() < 0.01 || py < cy - 36)) { this.vy = this.jumpSpeed; this.onGround=false; }
+      } else {
+        // wander
+        this.vx += this.facing * 180 * dt;
+        if (Math.abs(this.vx) > 60) this.vx *= 0.95;
+        // random flip
+        if (Math.random() < 0.002) this.facing *= -1;
+      }
+
+      // clamp
+      if (this.vx > this.speedMax) this.vx = this.speedMax;
+      if (this.vx < -this.speedMax) this.vx = -this.speedMax;
+
+      // integrate
+      this.x += this.vx * dt;
+      // horizontal collisions
+      if (this.collideHoriz()) { this.vx = 0; this.facing *= -1; }
+
+      this.y += this.vy * dt;
+      if (this.collideVert()) { this.vy = 0; this.onGround = true; } else this.onGround=false;
+
+      // animate
+      this.animTime += dt*1000;
+      if (this.animTime > 100){ this.animTime = 0; this.frame = (this.frame+1)%MOB_FRAMES.length; }
+
+      if (this.attackCooldown > 0) this.attackCooldown -= dt*1000;
+    }
+    collideHoriz(){
+      const left = Math.floor(this.x / TILE), right = Math.floor((this.x + this.w - 1)/TILE);
+      const top = Math.floor(this.y / TILE), bottom = Math.floor((this.y + this.h - 1)/TILE);
+      for (let ty=top; ty<=bottom; ty++){
+        if (this.vx > 0 && isSolid(right,ty)){ this.x = right*TILE - this.w - 0.01; return true; }
+        if (this.vx < 0 && isSolid(left,ty)){ this.x = (left+1)*TILE + 0.01; return true; }
+      }
+      return false;
+    }
+    collideVert(){
+      const left = Math.floor(this.x / TILE), right = Math.floor((this.x + this.w - 1)/TILE);
+      const top = Math.floor(this.y / TILE), bottom = Math.floor((this.y + this.h - 1)/TILE);
+      for (let tx=left; tx<=right; tx++){
+        if (this.vy > 0 && isSolid(tx,bottom)){ this.y = bottom*TILE - this.h - 0.01; return true; }
+        if (this.vy < 0 && isSolid(tx,top)){ this.y = (top+1)*TILE + 0.01; return true; }
+      }
+      return false;
+    }
+    draw(){
+      if (!this.alive) return;
+      if (dayProgress < 0.6) return; // invisible and inactive by design
+      const frameImg = MOB_FRAMES[this.frame];
+      ctx.save();
+      ctx.translate(this.x - cam.x + this.w/2, this.y - cam.y);
+      ctx.scale(this.facing,1);
+      ctx.drawImage(frameImg, -this.w/2, 0, this.w, this.h);
+      ctx.restore();
+      // small health bar
+      if (this.hp < 40){
+        const hx = this.x - cam.x, hy = this.y - cam.y - 6;
+        ctx.fillStyle = '#000'; ctx.fillRect(hx,hy,this.w,4);
+        ctx.fillStyle = '#ff6666'; ctx.fillRect(hx,hy, this.w * Math.max(0,this.hp/40), 4);
+      }
+    }
+  }
+
+  // Populate mob list near village area
+  const mobs = [];
+  function spawnMobs(){
+    mobs.length = 0;
+    for (let x = Math.floor(MAP_W*0.6); x < MAP_W-6; x+=8){
+      const g = findGroundX(x);
+      if (!g) continue;
+      mobs.push(new Mob(x*TILE, (g.y-2)*TILE));
+    }
+  }
+  spawnMobs();
+
+  // helper to test block solidity
+  function isSolid(tx,ty){
+    if (tx<0 || tx>=MAP_W || ty<0 || ty>=MAP_H) return true;
+    const b = map[ty][tx];
+    // 0 empty, 5 leaves, 6 spikes, 8 glass are non-solid for collision with player
+    if (b===0 || b===5 || b===6 || b===8) return false;
+    return true;
+  }
+
+  /* ----------------------------
+     UTILS
+     ---------------------------- */
+  function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+  function now(){ return performance.now(); }
+
+  /* ----------------------------
+     High-level game loop variables
+     ---------------------------- */
+
+  let last = now();
+  let dayProgress = 0; // 0..1 cycle: 0 day -> 0.5 dusk/night -> 1 day
+  const DAY_SPEED = 60 * 0.00002; // tweak cycle speed (lower = slower cycle)
+
+  // Draw utility: draw map region
+  function drawMap(){
+    // sky gradient by dayProgress
+    const t = dayProgress;
+    // day color -> night color lerp
+    const dayTop = [135,206,235], nightTop=[10,20,40];
+    const dayBot = [192,232,255], nightBot=[6,8,18];
+
+    const lerp = (a,b,t)=> a + (b-a)*t;
+    const top = `rgb(${Math.round(lerp(dayTop[0],nightTop[0],t))},${Math.round(lerp(dayTop[1],nightTop[1],t))},${Math.round(lerp(dayTop[2],nightTop[2],t))})`;
+    const bot = `rgb(${Math.round(lerp(dayBot[0],nightBot[0],t))},${Math.round(lerp(dayBot[1],nightBot[1],t))},${Math.round(lerp(dayBot[2],nightBot[2],t))})`;
+
+    const g = ctx.createLinearGradient(0,0,0,H);
+    g.addColorStop(0, top); g.addColorStop(1, bot);
+    ctx.fillStyle = g; ctx.fillRect(0,0,W,H);
+
+    // stars at night
+    if (t>0.4){
+      ctx.fillStyle = `rgba(255,255,255,${(t-0.4)*1.6})`;
+      for (let i=0;i<60;i++){
+        if (i%6===0) ctx.fillRect((i*73)%W, (i*41)% (H*0.6), 1,1);
+      }
+    }
+
+    // draw tiles
+    const startX = Math.floor(cam.x / TILE) - 1, endX = Math.ceil((cam.x+W)/TILE)+1;
+    const startY = Math.floor(cam.y / TILE) - 1, endY = Math.ceil((cam.y+H)/TILE)+1;
+    for (let y = startY; y<endY; y++){
+      for (let x = startX; x<endX; x++){
+        if (x<0 || x>=MAP_W || y<0 || y>=MAP_H) continue;
+        const id = map[y][x];
+        if (id === 0) continue;
+        const name = BLOCK_NAMES[id];
+        const img = tx[name];
+        if (img) ctx.drawImage(img, x*TILE - cam.x, y*TILE - cam.y, TILE, TILE);
+      }
+    }
+  }
+
+  // Player collision helpers
+  function collidesRect(x,y,w,h){
+    const left = Math.floor(x/TILE), right = Math.floor((x + w - 1)/TILE);
+    const top = Math.floor(y/TILE), bottom = Math.floor((y + h - 1)/TILE);
+    for (let ty=top; ty<=bottom; ty++){
+      for (let tx=left; tx<=right; tx++){
+        if (isSolid(tx,ty)) return true;
+      }
+    }
+    return false;
+  }
+
+  function playerUpdate(dt){
+    // input
+    const left = !!(keys.a || keys.arrowleft);
+    const right = !!(keys.d || keys.arrowright);
+    const jump = !!(keys.w || keys.arrowup || keys[' ']);
+    const attack = !!keys.e;
+
+    // horizontal acceleration
+    let desired = 0;
+    if (left) desired -= 1;
+    if (right) desired += 1;
+    if (desired !== 0) player.facing = desired>0?1:-1;
+
+    // accelerate toward desired speed (pixels/sec)
+    const target = desired * player.maxSpeed;
+    // smooth approach with accel
+    const deltaVx = target - player.vx;
+    const ax = clamp(deltaVx, -player.accel*dt, player.accel*dt);
+    player.vx += ax;
+    // friction if no input
+    if (desired === 0) player.vx *= Math.pow(0.0001, dt); // strong decay
+
+    // gravity
+    player.vy += player.gravity * dt;
+    // clamp vy
+    if (player.vy > 1200) player.vy = 1200;
+
+    // jump
+    if (jump && player.onGround){
+      player.vy = player.jumpVel;
+      player.onGround = false;
+    }
+
+    // integrate horizontal
+    player.x += player.vx * dt;
+    // horizontal collision
+    if (player.vx > 0){
+      if (collidesRect(player.x + player.w - 1, player.y, 1, player.h)){
+        // snap to tile boundary
+        const tileX = Math.floor((player.x + player.w - 1)/TILE);
+        player.x = tileX*TILE - player.w - 0.01;
+        player.vx = 0;
+      }
+    } else if (player.vx < 0){
+      if (collidesRect(player.x, player.y, 1, player.h)){
+        const tileX = Math.floor((player.x)/TILE);
+        player.x = (tileX + 1)*TILE + 0.01;
+        player.vx = 0;
+      }
+    }
+
+    // integrate vertical
+    player.y += player.vy * dt;
+    // vertical collisions
+    if (player.vy > 0){
+      if (collidesRect(player.x, player.y + player.h - 1, player.w, 1)){
+        const tileY = Math.floor((player.y + player.h -1)/TILE);
+        player.y = tileY*TILE - player.h - 0.01;
+        player.vy = 0; player.onGround = true;
+      } else player.onGround = false;
+    } else if (player.vy < 0){
+      if (collidesRect(player.x, player.y, player.w, 1)){
+        const tileY = Math.floor(player.y / TILE);
+        player.y = (tileY + 1)*TILE + 0.01;
+        player.vy = 0;
+      }
+    }
+
+    // spikes damage (if center bottom pixel on spike)
+    const footX = Math.floor((player.x + player.w/2)/TILE);
+    const footY = Math.floor((player.y + player.h - 2)/TILE);
+    if (footY>=0 && footY<MAP_H && footX>=0 && footX<MAP_W && map[footY][footX] === 6){
+      if (player.dmgCooldown <= 0){
+        player.hp -= 6; player.dmgCooldown = 500; updateHealth();
+      }
+    }
+    if (player.dmgCooldown > 0) player.dmgCooldown -= dt*1000;
+
+    // attack (E) uses sword if selected
+    const selected = inventoryOrder[selectedIndex];
+    if (attack && selected === 100 && !player.swing.active && player.attackCooldown <= 0){
+      player.swing.active = true; player.swing.t = 0; player.attackCooldown = 250;
+      // immediate hit-check (short range) — we'll also check during swing frames
+      hitMobsWithSword();
+    }
+    if (player.attackCooldown > 0) player.attackCooldown -= dt*1000;
+
+    // swing progress
+    if (player.swing.active){
+      player.swing.t += dt*1000;
+      if (player.swing.t >= player.swing.duration){ player.swing.active=false; player.swing.t=0; }
+    }
+
+    // update animation timer
+    player.animTime += dt*1000;
+    if (player.animTime > 80){ player.animTime = 0; player.animFrame = (player.animFrame+1) % PLAYER_FRAMES.length; }
+
+    // clamp hp
+    if (player.hp < 0) player.hp = 0;
+  }
+
+  function hitMobsWithSword(){
+    // find mobs within cone in front of player
+    const px = player.x + player.w/2, py = player.y + player.h/2;
+    mobs.forEach(m => {
+      if (!m.alive) return;
+      const mx = m.x + m.w/2, my = m.y + m.h/2;
+      const dx = mx - px, dy = my - py;
+      const dist = Math.hypot(dx, dy);
+      // check facing direction
+      if (dist < 64 && dx * player.facing > -8){
+        m.hp -= 18;
+        m.vy = -260; // knockback up
+        m.vx += player.facing * 160; // horizontal knock
+        if (m.hp <= 0){ m.alive = false; }
+      }
+    });
+  }
+
+  // update health display
+  function updateHealth(){ HEALTH.textContent = `HP: ${Math.max(0,Math.round(player.hp))}`; }
+
+  // main update loop
+  function step(){
+    const t = now();
+    let dt = (t - last)/1000;
+    if (dt > 0.032) dt = 0.032; // clamp big frames
+    last = t;
+
+    // update day-night cycle
+    dayProgress += DAY_SPEED * dt * 60;
+    if (dayProgress > 1) dayProgress -= 1;
+
+    // update player physics
+    playerUpdate(dt);
+
+    // update mobs
+    mobs.forEach(m => m.update(dt));
+
+    // simple mob-player contact damage
+    mobs.forEach(m => {
+      if (!m.alive) return;
+      if (dayProgress < 0.6) return;
+      const hit = rectOverlap(player.x, player.y, player.w, player.h, m.x, m.y, m.w, m.h);
+      if (hit && m.attackCooldown <= 0 && player.dmgCooldown <= 0){
+        player.hp -= 8; player.dmgCooldown = 500; m.attackCooldown = 900;
+        updateHealth();
+      }
+    });
+
+    cam.update();
+
+    render();
+
+    // stop if dead? keep running but show overlay
+    requestAnimationFrame(step);
+  }
+
+  function rectOverlap(x1,y1,w1,h1,x2,y2,w2,h2){
+    return !(x1+w1 <= x2 || x2+w2 <= x1 || y1+h1 <= y2 || y2+h2 <= y1);
+  }
+
+  /* ----------------------------
+     RENDER
+     ---------------------------- */
+
+  function render(){
+    // clear with sky & gradient done in drawMap
+    drawMap();
+
+    // draw mobs behind player or above depending on Y
+    mobs.forEach(m => m.draw());
+
+    // draw player shadow
+    ctx.save();
+    ctx.fillStyle = "rgba(0,0,0,0.28)";
+    ctx.beginPath();
+    const sx = player.x - cam.x + player.w/2, sy = player.y - cam.y + player.h - 8;
+    ctx.ellipse(sx, sy, 22, 7, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+
+    // draw player sprite (frame)
+    const pf = PLAYER_FRAMES[player.animFrame];
+    ctx.save();
+    // bobbing
+    const bob = Math.sin((player.animTime/1000)*Math.PI*2) * 2;
+    ctx.translate(player.x - cam.x + player.w/2, player.y - cam.y + bob);
+    ctx.scale(player.facing, 1);
+    ctx.drawImage(pf, -player.w/2, 0, player.w, player.h);
+
+    // draw sword if equipped and swinging
+    if (inventoryOrder[selectedIndex] === 100){
+      // draw sword with arc rotation around player's hand
+      const swing = player.swing;
+      if (swing.active){
+        const p = swing.t / swing.duration;
+        const eased = Math.sin(Math.min(1, p) * Math.PI); // ease in-out
+        const angle = eased * (player.facing * -1.8); // radians
+        ctx.save();
+        // translate to hand position
+        ctx.translate(player.w*0.35, player.h*0.35);
+        ctx.rotate(angle);
+        ctx.drawImage(SWORD_IMG, -TILE*0.6, -TILE*0.6, TILE*1.2, TILE*1.2);
+        ctx.restore();
+      } else {
+        // idle hold
+        ctx.save();
+        ctx.translate(player.w*0.35, player.h*0.35);
+        ctx.rotate(player.facing * -0.2);
+        ctx.drawImage(SWORD_IMG, -TILE*0.6, -TILE*0.6, TILE*1.2, TILE*1.2);
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+
+    // UI overlays
+    // if dead, overlay
+    if (player.hp <= 0){
+      ctx.fillStyle = "rgba(0,0,0,0.6)";
+      ctx.fillRect(0,0,W,H);
+      ctx.fillStyle = "#ff5555";
+      ctx.font = "bold 48px monospace"; ctx.textAlign="center";
+      ctx.fillText("YOU DIED", W/2, H/2);
+    }
+  }
+
+  /* ----------------------------
+     Initialization drawing helpers + start
+     ---------------------------- */
+
+  // create mob frames list for drawing
+  const MOB_FRAMES = MOB_FRAMES || [] ; // ensured earlier
+  // we already generated MOB_FRAMES array
+
+  // helper to draw initial textures for UI slots (done via buildInventoryUI)
+  // event: window resize scale canvas to container (we keep pixel scale fixed here)
+  function resize(){
+    W = canvas.width; H = canvas.height;
+  }
+  window.addEventListener('resize', resize);
+
+  // update health UI initially
+  updateHealth();
+
+  // kick off loop
+  last = now();
+  requestAnimationFrame(step);
+
+  // Prevent right-click context menu over body as well (some browsers)
+  window.addEventListener('contextmenu', e => { if (e.target === canvas) e.preventDefault(); });
+
+  /* ====================
+     ADDITIONAL FUNCTIONS
+     ==================== */
+
+  // Exposed helper: spawn more mobs (developer)
+  window._spawnMobs = spawnMobs;
+
+  // build inventory on load (call at end to ensure textures ready)
+  buildInventoryUI();
+
+  // Small polish: show a small FPS / debug? not necessary
+
+})();
+</script>
+</body>
+</html>
